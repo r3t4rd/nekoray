@@ -48,7 +48,9 @@ type nekoConnJSON struct {
 	ProcessPath string `json:"ProcessPath"`
 	Upload      int64  `json:"Upload"`
 	Download    int64  `json:"Download"`
+	Error       string `json:"Error"`
 	Active      bool   `json:"Active"`
+	State       string `json:"State"`
 }
 
 func metadataToJSON(meta trafficontrol.TrackerMetadata, active bool) nekoConnJSON {
@@ -115,6 +117,24 @@ func metadataToJSON(meta trafficontrol.TrackerMetadata, active bool) nekoConnJSO
 		down = meta.Download.Load()
 	}
 
+	state := "idle"
+	errMsg := ""
+	netName := string(meta.Metadata.Network)
+	if up+down > 0 {
+		state = "ok"
+	} else if active {
+		state = "wait"
+	} else if netName == "tcp" {
+		dur := time.Since(meta.CreatedAt)
+		if !meta.ClosedAt.IsZero() {
+			dur = meta.ClosedAt.Sub(meta.CreatedAt)
+		}
+		if dur <= 12*time.Second {
+			state = "fail"
+			errMsg = "no response"
+		}
+	}
+
 	return nekoConnJSON{
 		ID:          meta.ID.String(),
 		Tag:         tag,
@@ -125,12 +145,14 @@ func metadataToJSON(meta trafficontrol.TrackerMetadata, active bool) nekoConnJSO
 		Host:        displayHost,
 		DestIP:      destIP,
 		DestPort:    destPort,
-		Network:     meta.Metadata.Network,
+		Network:     netName,
 		Process:     processName,
 		ProcessPath: processPath,
 		Upload:      up,
 		Download:    down,
+		Error:       errMsg,
 		Active:      active,
+		State:       state,
 	}
 }
 

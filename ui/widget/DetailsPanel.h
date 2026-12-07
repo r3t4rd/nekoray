@@ -7,17 +7,19 @@
 #include <QComboBox>
 #include <QCheckBox>
 #include <QLabel>
+#include <QTimer>
 
 class DetailsPanel : public QWidget {
     Q_OBJECT
 
 public:
-    explicit DetailsPanel(QWidget *parent = nullptr);
+    explicit DetailsPanel(QWidget *parent = nullptr, const QString &persistKey = QStringLiteral("details_ui"));
 
     void updateConnections(const QJsonArray &arr);
 
 private slots:
     void rebuildTree();
+    void persistUi();
 
 private:
     enum GroupMode {
@@ -39,4 +41,10 @@ private:
     QTreeWidget *tree = nullptr;
     QLabel *summary = nullptr;
     QJsonArray lastConnections;
+    QString persistKey;
+    bool restoringUi = false;
+    QTimer *persistTimer = nullptr;
+
+    void restoreUi();
+    void schedulePersist();
 };

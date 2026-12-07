@@ -101,6 +101,10 @@ namespace NekoGui {
         bool old_share_link_format = true;
         int traffic_loop_interval = 1000;
         bool connection_statistics = true;
+        bool route_auto_debug = false;
+        QString auto_route_rules = "{\"proxy\":[],\"proxy_ip\":[],\"direct\":[]}";
+        QString details_ui = "";
+        QString simple_details_ui = "";
         int current_group = 0; // group id
         QString mux_protocol = "h2mux";
         bool mux_padding = false;
@@ -136,6 +140,8 @@ namespace NekoGui {
         bool ui_simple_mode = true;
         int ui_simple_bg = 1; // 1=anime ver1, 2=casual ver2
         int simple_last_profile_id = -1;
+        bool ui_simple_side_panel = false;
+        int ui_simple_side_w = 420;
 
         // Socks & HTTP Inbound
         QString inbound_address = "127.0.0.1";

@@ -253,6 +253,8 @@ namespace NekoGui {
         _add(new configItem("ui_simple_mode", &ui_simple_mode, itemType::boolean));
         _add(new configItem("ui_simple_bg", &ui_simple_bg, itemType::integer));
         _add(new configItem("simple_last_profile", &simple_last_profile_id, itemType::integer));
+        _add(new configItem("ui_simple_side", &ui_simple_side_panel, itemType::boolean));
+        _add(new configItem("ui_simple_side_w", &ui_simple_side_w, itemType::integer));
         _add(new configItem("language", &language, itemType::integer));
         _add(new configItem("spmode2", &remember_spmode, itemType::stringList));
         _add(new configItem("skip_cert", &skip_cert, itemType::boolean));
@@ -264,6 +266,10 @@ namespace NekoGui {
         _add(new configItem("active_routing", &active_routing, itemType::string));
         _add(new configItem("mw_size", &mw_size, itemType::string));
         _add(new configItem("conn_stat", &connection_statistics, itemType::boolean));
+        _add(new configItem("route_auto_debug", &route_auto_debug, itemType::boolean));
+        _add(new configItem("auto_route_rules", &auto_route_rules, itemType::string));
+        _add(new configItem("details_ui", &details_ui, itemType::string));
+        _add(new configItem("simple_details_ui", &simple_details_ui, itemType::string));
         _add(new configItem("vpn_impl", &vpn_implementation, itemType::integer));
         _add(new configItem("vpn_mtu", &vpn_mtu, itemType::integer));
         _add(new configItem("vpn_ipv6", &vpn_ipv6, itemType::boolean));

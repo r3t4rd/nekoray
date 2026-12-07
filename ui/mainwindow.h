@@ -37,6 +37,7 @@ class DialogHotkey;
 class DetailsPanel;
 class StatsPanel;
 class SimpleModeWidget;
+class RouteAutoTuner;
 
 #endif
 
@@ -68,7 +69,7 @@ public:
 
     void neko_start(int _id = -1);
 
-    void neko_stop(bool crash = false, bool sem = false);
+    void neko_stop(bool crash = false, bool sem = false, bool releaseKillSwitch = true);
 
     void neko_set_spmode_system_proxy(bool enable, bool save = true);
 
@@ -241,11 +242,17 @@ private:
     DetailsPanel *detailsPanel = nullptr;
     StatsPanel *statsPanel = nullptr;
     SimpleModeWidget *simpleMode = nullptr;
+    RouteAutoTuner *routeAutoTuner = nullptr;
     QSize advancedSizeHint{1000, 700};
 
     //
 
     void HotkeyEvent(const QString &key);
+
+    void pollCoreHealth();
+
+    bool coreHealthBusy = false;
+    int coreHealthMisses = 0;
 
     bool StartVPNProcess();
 

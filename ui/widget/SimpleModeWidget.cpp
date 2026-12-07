@@ -1,10 +1,14 @@
 #include "SimpleModeWidget.h"
 #include "StatsPanel.h"
+#include "DetailsPanel.h"
 
 
 
 #include "db/Database.hpp"
 #include "main/NekoGui.hpp"
+#ifdef Q_OS_WIN
+#include "sys/windows/KillSwitch.hpp"
+#endif
 
 
 
@@ -24,6 +28,8 @@
 #include <QSizePolicy>
 #include <QFontMetrics>
 #include <QColor>
+#include <QCheckBox>
+#include <QCursor>
 
 
 
@@ -51,7 +57,9 @@ SimpleModeWidget::SimpleModeWidget(QWidget *parent) : QWidget(parent) {
     bgBtn = new QPushButton(tr("Theme"), this);
     rulesBtn = new QPushButton(tr("Rules"), this);
     testBtn = new QPushButton(tr("Test"), this);
-    for (auto *b: {advancedBtn, updateBtn, bgBtn, rulesBtn, testBtn}) {
+    dropBtn = new QPushButton(tr("Drop test"), this);
+    statsBtn = new QPushButton(tr("Stats"), this);
+    for (auto *b: {advancedBtn, updateBtn, bgBtn, rulesBtn, testBtn, dropBtn, statsBtn}) {
         b->setCursor(Qt::PointingHandCursor);
         b->setFixedHeight(28);
         applyChromeButtonStyle(b);
@@ -207,11 +215,69 @@ SimpleModeWidget::SimpleModeWidget(QWidget *parent) : QWidget(parent) {
 
 
 
+    sidePanel = new QFrame(this);
+    sidePanel->setObjectName("simpleSide");
+    sidePanel->setStyleSheet(
+        "#simpleSide {"
+        "  background: rgba(12,14,20,210);"
+        "  border-left: 1px solid rgba(255,255,255,40);"
+        "}"
+        "QLabel, QCheckBox { color: #eee; }"
+        "QTreeWidget { background: rgba(0,0,0,80); color: #eee; border: none; }"
+        "QHeaderView::section { background: rgba(255,255,255,20); color: #ddd; border: none; padding: 3px; }"
+        "QLineEdit, QComboBox { background: rgba(255,255,255,18); color: #eee; border: 1px solid rgba(255,255,255,30); padding: 2px 6px; }");
+    auto *sideLay = new QVBoxLayout(sidePanel);
+    sideLay->setContentsMargins(8, 8, 8, 8);
+    sideLay->setSpacing(6);
+    auto *sideTitle = new QLabel(tr("Who connects where"), sidePanel);
+    sideTitle->setStyleSheet("font-weight: 700; font-size: 13px;");
+    sideLay->addWidget(sideTitle);
+    autoFixBox = new QCheckBox(tr("Auto-fix: unreachable → Proxy"), sidePanel);
+    autoFixBox->setToolTip(tr("If a site or IP does not respond on Direct, send it through the proxy. "
+                              "No extra setup. Local/LAN is left alone."));
+    autoFixBox->setChecked(false);
+    autoFixBox->blockSignals(true);
+    autoFixBox->setChecked(NekoGui::dataStore->route_auto_debug);
+    autoFixBox->blockSignals(false);
+    sideLay->addWidget(autoFixBox);
+    autoFixLog = new QLabel(sidePanel);
+    autoFixLog->setWordWrap(true);
+    autoFixLog->setStyleSheet("color:#f0c84a; font-size:11px;");
+    autoFixLog->setText(tr("Green = ok, yellow = connecting, red = error."));
+    sideLay->addWidget(autoFixLog);
+    sideDetails = new DetailsPanel(sidePanel, QStringLiteral("simple_details_ui"));
+    sideLay->addWidget(sideDetails, 1);
+    sidePanel->hide();
+    sideOpen = NekoGui::dataStore->ui_simple_side_panel;
+    sideW = NekoGui::dataStore->ui_simple_side_w;
+    if (sideW < 260) sideW = 420;
+
+    sideGrip = new QWidget(this);
+    sideGrip->setObjectName("simpleSideGrip");
+    sideGrip->setCursor(Qt::SizeHorCursor);
+    sideGrip->setStyleSheet("background: rgba(255,255,255,35);");
+    sideGrip->installEventFilter(this);
+    sideGrip->hide();
+
+
+
     connect(advancedBtn, &QPushButton::clicked, this, &SimpleModeWidget::requestAdvancedMode);
     connect(updateBtn, &QPushButton::clicked, this, &SimpleModeWidget::requestCheckUpdate);
     connect(bgBtn, &QPushButton::clicked, this, &SimpleModeWidget::requestToggleBackground);
     connect(rulesBtn, &QPushButton::clicked, this, &SimpleModeWidget::requestEditRules);
     connect(testBtn, &QPushButton::clicked, this, &SimpleModeWidget::requestUrlTest);
+    connect(dropBtn, &QPushButton::clicked, this, &SimpleModeWidget::requestToggleKillDrop);
+    connect(statsBtn, &QPushButton::clicked, this, [this] {
+        setSidePanelOpen(!sideOpen);
+        emit requestSidePanel(sideOpen);
+    });
+    connect(autoFixBox, &QCheckBox::toggled, this, [this](bool on) {
+        NekoGui::dataStore->route_auto_debug = on;
+        NekoGui::dataStore->Save();
+        if (on) {
+            appendAutoFixLog(tr("Auto-fix on: if Direct cannot reach a site/IP, it goes to Proxy."));
+        }
+    });
 
 
 
@@ -392,6 +458,27 @@ void SimpleModeWidget::pushTrafficSample(qint64 proxyUpRate, qint64 proxyDownRat
             {TrafficSparkline::colorProxyUp(), TrafficSparkline::colorProxyDown(),
              TrafficSparkline::colorDirectUp(), TrafficSparkline::colorDirectDown()});
     }
+}
+
+void SimpleModeWidget::updateConnections(const QJsonArray &arr) {
+    if (sideDetails) sideDetails->updateConnections(arr);
+}
+
+void SimpleModeWidget::appendAutoFixLog(const QString &line) {
+    if (!autoFixLog) return;
+    autoFixLog->setText(line);
+}
+
+void SimpleModeWidget::setSidePanelOpen(bool open) {
+    sideOpen = open;
+    NekoGui::dataStore->ui_simple_side_panel = open;
+    NekoGui::dataStore->Save();
+    if (statsBtn) statsBtn->setText(open ? tr("Hide") : tr("Stats"));
+    rebuildChromeLayout();
+}
+
+bool SimpleModeWidget::isSidePanelOpen() const {
+    return sideOpen;
 }
 
 
@@ -586,11 +673,27 @@ void SimpleModeWidget::updateHeroText() {
         return;
     }
     bool on = NekoGui::dataStore->started_id >= 0;
+#ifdef Q_OS_WIN
+    if (dropBtn) dropBtn->setText(NekoGui_sys::KillSwitch::IsEmulating() ? tr("Restore") : tr("Drop test"));
+    if (NekoGui_sys::KillSwitch::BlocksNow()) {
+        heroTitle->setText(tr("Нет сети"));
+        heroSub->setText(NekoGui_sys::KillSwitch::IsEmulating()
+                             ? tr("Drill: proxied apps blocked")
+                             : tr("Tunnel is down, proxied apps blocked"));
+        heroSub->setStyleSheet("color: #e8a4a4; font-size: 13px; font-weight: 600; background: transparent;");
+        fitHeroTitleFont();
+        return;
+    }
+#endif
     if (on) {
         auto ent = NekoGui::profileManager->GetProfile(NekoGui::dataStore->started_id);
         QString name = ent ? ent->bean->DisplayName() : QString::number(NekoGui::dataStore->started_id);
         heroTitle->setText(name);
+#ifdef Q_OS_WIN
+        heroSub->setText(NekoGui_sys::KillSwitch::IsArmed() ? tr("Connected, kill switch on") : tr("Connected"));
+#else
         heroSub->setText(tr("Connected"));
+#endif
         heroSub->setStyleSheet("color: #8fceb0; font-size: 13px; font-weight: 600; background: transparent;");
     } else {
         heroTitle->setText(tr("Подключись"));
@@ -650,6 +753,30 @@ void SimpleModeWidget::resizeEvent(QResizeEvent *e) {
 
 
 bool SimpleModeWidget::eventFilter(QObject *obj, QEvent *event) {
+    if (obj == sideGrip) {
+        auto *me = dynamic_cast<QMouseEvent *>(event);
+        if (event->type() == QEvent::MouseButtonPress && me && me->button() == Qt::LeftButton) {
+            sideDragging = true;
+            sideDragStartX = me->globalPosition().toPoint().x();
+            sideDragStartW = sideW;
+            sideGrip->grabMouse();
+            return true;
+        }
+        if (event->type() == QEvent::MouseMove && sideDragging && me) {
+            const int dx = sideDragStartX - me->globalPosition().toPoint().x();
+            sideW = qBound(kSideMin, sideDragStartW + dx, qMin(kSideMax, width() - 280));
+            rebuildChromeLayout();
+            return true;
+        }
+        if (event->type() == QEvent::MouseButtonRelease && sideDragging) {
+            sideDragging = false;
+            sideGrip->releaseMouse();
+            NekoGui::dataStore->ui_simple_side_w = sideW;
+            NekoGui::dataStore->Save();
+            return true;
+        }
+        return false;
+    }
     if (obj == hero && event->type() == QEvent::MouseButtonRelease) {
         if (disconnecting) return true;
         bool on = NekoGui::dataStore->started_id >= 0;
@@ -678,33 +805,64 @@ void SimpleModeWidget::keyPressEvent(QKeyEvent *event) {
 
 void SimpleModeWidget::rebuildChromeLayout() {
     const int m = 12;
+    int side = 0;
+    if (sideOpen && sidePanel) {
+        sideW = qBound(kSideMin, sideW, qMin(kSideMax, width() - 280));
+        side = sideW;
+    }
+    const int contentW = qMax(1, width() - side);
+
     advancedBtn->adjustSize();
     updateBtn->adjustSize();
     rulesBtn->adjustSize();
     bgBtn->adjustSize();
     testBtn->adjustSize();
-
-
+    if (dropBtn) {
+#ifdef Q_OS_WIN
+        dropBtn->setText(NekoGui_sys::KillSwitch::IsEmulating() ? tr("Restore") : tr("Drop test"));
+#else
+        dropBtn->hide();
+#endif
+        dropBtn->adjustSize();
+    }
+    if (statsBtn) statsBtn->adjustSize();
 
     advancedBtn->move(m, m);
     updateBtn->move(advancedBtn->x() + advancedBtn->width() + 8, m);
-    bgBtn->move(width() - m - bgBtn->width(), m);
+    const int rightEdge = contentW - m;
+    bgBtn->move(rightEdge - bgBtn->width(), m);
     rulesBtn->move(bgBtn->x() - 8 - rulesBtn->width(), m);
+    if (statsBtn) {
+        statsBtn->move(rulesBtn->x() - 8 - statsBtn->width(), m);
+        statsBtn->raise();
+    }
     advancedBtn->raise();
     updateBtn->raise();
     rulesBtn->raise();
     bgBtn->raise();
 
-
+    if (sidePanel) {
+        if (sideOpen) {
+            sidePanel->setGeometry(contentW, 0, side, height());
+            sidePanel->show();
+            sidePanel->raise();
+            if (sideGrip) {
+                sideGrip->setGeometry(qMax(0, contentW - 4), 0, 8, height());
+                sideGrip->show();
+                sideGrip->raise();
+            }
+        } else {
+            sidePanel->hide();
+            if (sideGrip) sideGrip->hide();
+        }
+    }
 
     QRect heroR = mapDesignRect(kHeroX, kHeroY, kHeroW, kHeroH);
-    heroR = heroR.intersected(rect().adjusted(8, 56, -8, -8));
+    heroR = heroR.intersected(QRect(0, 0, contentW, height()).adjusted(8, 56, -8, -8));
     if (heroR.height() < 72) heroR.setHeight(72);
     hero->setGeometry(heroR);
     hero->raise();
     fitHeroTitleFont();
-
-
 
     // Speeds sit just above the hero / server-name block
     speedProxy->adjustSize();
@@ -712,23 +870,19 @@ void SimpleModeWidget::rebuildChromeLayout() {
     const int speedGap = 2;
     const int speedH = speedProxy->sizeHint().height() + speedDirect->sizeHint().height() + speedGap;
     const int speedY = qMax(m + 32, heroR.top() - speedH - 8);
-    const int speedW = qMin(width() - 24, qMax(heroR.width(), 220));
-    const int speedX = (width() - speedW) / 2;
+    const int speedW = qMin(contentW - 24, qMax(heroR.width(), 220));
+    const int speedX = (contentW - speedW) / 2;
     speedProxy->setGeometry(speedX, speedY, speedW, speedProxy->sizeHint().height());
     speedDirect->setGeometry(speedX, speedY + speedProxy->height() + speedGap, speedW, speedDirect->sizeHint().height());
     speedProxy->raise();
     speedDirect->raise();
 
-
-
     heroSub->adjustSize();
-    const int subW = qMin(width() - 24, qMax(heroR.width(), heroSub->sizeHint().width() + 20));
-    const int subX = (width() - subW) / 2;
+    const int subW = qMin(contentW - 24, qMax(heroR.width(), heroSub->sizeHint().width() + 20));
+    const int subX = (contentW - subW) / 2;
     const int subY = heroR.bottom() + 8;
     heroSub->setGeometry(subX, subY, subW, heroSub->sizeHint().height());
     heroSub->raise();
-
-
 
     // Full-width list, pinned to bottom (taller than before)
     const int listMaxH = qMax(88, (int) (height() * kListHeightFraction));
@@ -742,26 +896,29 @@ void SimpleModeWidget::rebuildChromeLayout() {
     int listH = listBottom - listTop;
     if (listH > 40) {
         const int groupY = listTop - groupH - 4;
-        groupScroll->setGeometry(0, groupY, width(), groupH);
+        groupScroll->setGeometry(0, groupY, contentW, groupH);
         groupScroll->show();
         groupScroll->raise();
 
-        serverScroll->setGeometry(0, listTop, width(), listH);
+        serverScroll->setGeometry(0, listTop, contentW, listH);
         serverScroll->show();
         serverScroll->raise();
         makeTransparent(serverScroll->viewport());
 
-
-
-        // Test button: top-right above the server list
-        const int testX = width() - m - testBtn->width();
+        const int testX = contentW - m - testBtn->width();
         const int testY = groupY - testH - 6;
         testBtn->move(testX, testY);
         testBtn->show();
         testBtn->raise();
+        if (dropBtn) {
+            dropBtn->move(testX - 8 - dropBtn->width(), testY);
+            dropBtn->show();
+            dropBtn->raise();
+        }
     } else {
         groupScroll->hide();
         serverScroll->hide();
         testBtn->hide();
+        if (dropBtn) dropBtn->hide();
     }
 }

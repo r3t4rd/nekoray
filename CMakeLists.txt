@@ -237,6 +237,8 @@ set(PROJECT_SOURCES
         ui/widget/SimpleModeWidget.h
         ui/widget/SimpleRouteEditor.cpp
         ui/widget/SimpleRouteEditor.h
+        ui/widget/RouteAutoTuner.cpp
+        ui/widget/RouteAutoTuner.h
 
         res/neko.qrc
         res/theme/feiyangqingyun/qss.qrc
@@ -276,6 +278,11 @@ set_property(TARGET nekobox PROPERTY AUTORCC ON)
 set_target_properties(nekobox PROPERTIES
         WIN32_EXECUTABLE TRUE
 )
+if (NKR_OUTPUT_NAME)
+    set_target_properties(nekobox PROPERTIES OUTPUT_NAME "${NKR_OUTPUT_NAME}")
+else ()
+    set_target_properties(nekobox PROPERTIES OUTPUT_NAME "nekobox")
+endif ()
 
 # Target Source Translations
 

@@ -408,6 +408,19 @@
               </property>
              </widget>
             </item>
+            <item>
+             <widget class="QCheckBox" name="route_auto_debug">
+              <property name="text">
+               <string>Auto-fix failed routes</string>
+              </property>
+              <property name="checked">
+               <bool>false</bool>
+              </property>
+              <property name="toolTip">
+               <string>If a site or IP does not respond on Direct, send it through the proxy. Local/LAN is left alone.</string>
+              </property>
+             </widget>
+            </item>
            </layout>
           </widget>
          </item>

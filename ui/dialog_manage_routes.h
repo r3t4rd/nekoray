@@ -24,6 +24,9 @@ public:
 
     void openCustomRouteEditor(bool global = false);
 
+    // Reload UI from datastore (after Easy Mode saves the same rules).
+    void ReloadFromDatastore();
+
 private:
     Ui::DialogManageRoutes *ui;
 

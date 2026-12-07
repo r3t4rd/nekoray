@@ -21,6 +21,13 @@ public:
     void loadFromJson(const QString &json);
     [[nodiscard]] QString toJson() const;
 
+    // Easy ↔ Advanced: sites live in routing domain lists, apps/split in Custom Route JSON.
+    void loadFromDatastore();
+    void saveToDatastore() const;
+
+    // Move Easy domain_suffix rules into Advanced Direct/Proxy lists (one store).
+    static void MigrateSharedRules();
+
 private:
     struct ListPage {
         QListWidget *list = nullptr;

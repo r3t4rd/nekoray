@@ -280,9 +280,9 @@ SimpleRouteEditor::SimpleRouteEditor(QWidget *parent) : QDialog(parent) {
 
     auto *root = new QVBoxLayout(this);
     auto *hint = new QLabel(
-        tr("Same data as Advanced → Custom Route.\n"
-           "Priority (highest first): Sites/Apps by server → Sites → Apps.\n"
-           "Restart the tunnel after saving if it asks."),
+        tr("Sites are the same lists as Advanced → Direct / Proxy domains.\n"
+           "Apps and per-server rules are Advanced → Custom Route JSON.\n"
+           "Priority (highest first): Sites/Apps by server → Sites → Apps."),
         this);
     hint->setWordWrap(true);
     hint->setStyleSheet("color:#666; margin-bottom:6px;");
@@ -479,15 +479,127 @@ bool SimpleRouteEditor::syncListsFromJson() {
     return true;
 }
 
+void SimpleRouteEditor::MigrateSharedRules() {
+    auto *r = NekoGui::dataStore->routing.get();
+    if (!r) return;
+
+    auto addUnique = [](QStringList *list, const QString &d) {
+        auto t = d.trimmed();
+        if (!list || t.isEmpty()) return;
+        for (const auto &x: *list) {
+            if (x.compare(t, Qt::CaseInsensitive) == 0) return;
+        }
+        *list << t;
+    };
+    QStringList direct = SplitLinesSkipSharp(r->direct_domain);
+    QStringList proxy = SplitLinesSkipSharp(r->proxy_domain);
+    QJsonArray kept;
+    bool stripped = false;
+
+    auto consume = [&](const QString &raw) {
+        auto t = raw.trimmed();
+        if (t.isEmpty()) return;
+        auto obj = QString2QJsonObject(t);
+        for (const auto &v: obj.value("rules").toArray()) {
+            if (!v.isObject()) {
+                kept += v;
+                continue;
+            }
+            auto rule = v.toObject();
+            const auto outbound = rule.value("outbound").toString();
+            const auto keys = rule.keys();
+            const QStringList known{QStringLiteral("domain_suffix"), QStringLiteral("outbound")};
+            bool extra = false;
+            for (const auto &k: keys) {
+                if (!known.contains(k)) {
+                    extra = true;
+                    break;
+                }
+            }
+            if (!extra && rule.contains("domain_suffix") &&
+                (outbound == QStringLiteral("proxy") || outbound == QStringLiteral("direct") || outbound == QStringLiteral("bypass"))) {
+                auto *dst = (outbound == QStringLiteral("proxy")) ? &proxy : &direct;
+                for (const auto &d: rule.value("domain_suffix").toArray()) addUnique(dst, d.toString());
+                stripped = true;
+                continue;
+            }
+            kept += rule;
+        }
+    };
+    consume(r->custom);
+    consume(NekoGui::dataStore->custom_route_global);
+
+    const bool globalWasUsed = !QString2QJsonObject(NekoGui::dataStore->custom_route_global).value("rules").toArray().isEmpty();
+    if (!stripped && !globalWasUsed) return;
+
+    r->direct_domain = direct.join('\n');
+    r->proxy_domain = proxy.join('\n');
+    r->custom = QString::fromUtf8(QJsonDocument(QJsonObject{{"rules", kept}}).toJson(QJsonDocument::Indented));
+    NekoGui::dataStore->custom_route_global = QStringLiteral("{\"rules\": []}");
+    r->Save();
+    NekoGui::dataStore->Save();
+}
+
+void SimpleRouteEditor::loadFromDatastore() {
+    clearFriendlyLists();
+    otherRulesJson.clear();
+    refillServerCombo(serverSites.server);
+    refillServerCombo(serverApps.server);
+
+    auto *r = NekoGui::dataStore->routing.get();
+    auto loadLines = [](QListWidget *list, const QString &text) {
+        if (!list) return;
+        for (const auto &line: SplitLines(text)) {
+            auto t = line.trimmed();
+            if (t.isEmpty() || t.startsWith('#')) continue;
+            addListRow(list, t);
+        }
+    };
+    if (r) {
+        loadLines(directSites.list, r->direct_domain);
+        loadLines(proxySites.list, r->proxy_domain);
+    }
+
+    auto mergeJson = [](const QString &a, const QString &b) -> QJsonArray {
+        QJsonArray rules;
+        auto take = [&](const QString &raw) {
+            auto t = raw.trimmed();
+            if (t.isEmpty()) return;
+            auto obj = QString2QJsonObject(t);
+            for (const auto &v: obj.value("rules").toArray()) rules += v;
+        };
+        take(a);
+        take(b);
+        return rules;
+    };
+    parseRulesIntoLists(mergeJson(r ? r->custom : QString(), NekoGui::dataStore->custom_route_global));
+    syncJsonFromLists();
+}
+
+void SimpleRouteEditor::saveToDatastore() const {
+    auto *r = NekoGui::dataStore->routing.get();
+    if (!r) return;
+
+    auto joinList = [](QListWidget *list) -> QString {
+        if (!list) return {};
+        QStringList lines;
+        for (int i = 0; i < list->count(); ++i) {
+            auto t = list->item(i)->text().trimmed();
+            if (!t.isEmpty()) lines << t;
+        }
+        return lines.join('\n');
+    };
+    r->direct_domain = joinList(directSites.list);
+    r->proxy_domain = joinList(proxySites.list);
+    r->custom = toJson();
+    NekoGui::dataStore->custom_route_global = QStringLiteral("{\"rules\": []}");
+    r->Save();
+    NekoGui::dataStore->Save();
+}
+
 QString SimpleRouteEditor::toJson() const {
     QJsonArray rules;
 
-    auto pushDomain = [&](QListWidget *list, const char *outbound) {
-        auto arr = collectList(list);
-        if (!arr.isEmpty()) {
-            rules += QJsonObject{{"domain_suffix", arr}, {"outbound", QString::fromUtf8(outbound)}};
-        }
-    };
     auto pushProc = [&](QListWidget *list, const char *outbound) {
         auto arr = collectList(list);
         if (!arr.isEmpty()) {
@@ -495,8 +607,10 @@ QString SimpleRouteEditor::toJson() const {
         }
     };
 
+    // Sites (direct/proxy domain) are stored in routing->direct_domain / proxy_domain,
+    // not here — otherwise Advanced text boxes and Easy lists diverge.
     // sing-box: first matching rule wins. Priority (highest → lowest):
-    // 1) Sites by server  2) Apps by server  3) Direct/Proxy sites  4) Direct/Proxy apps
+    // 1) Sites by server  2) Apps by server  3) Direct/Proxy apps  (+ Advanced domain lists)
     auto pushServerMap = [&](QListWidget *list, bool isDomain) {
         if (!list) return;
         QMap<QString, QJsonArray> byOutbound;
@@ -520,9 +634,6 @@ QString SimpleRouteEditor::toJson() const {
     };
     pushServerMap(serverSites.list, true);
     pushServerMap(serverApps.list, false);
-    // Sites before apps: domain rules beat process (2ip.ru Direct wins over opera.exe Proxy).
-    pushDomain(directSites.list, "direct");
-    pushDomain(proxySites.list, "proxy");
     pushProc(directApps.list, "direct");
     pushProc(proxyApps.list, "proxy");
 

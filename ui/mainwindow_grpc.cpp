@@ -1,5 +1,8 @@
 #include "./ui_mainwindow.h"
 #include "mainwindow.h"
+#ifdef Q_OS_WIN
+#include "sys/windows/KillSwitch.hpp"
+#endif
 
 #include "db/Database.hpp"
 #include "db/ConfigBuilder.hpp"
@@ -412,13 +415,58 @@ void MainWindow::neko_start(int _id) {
     auto restartMsgboxTimer = new MessageBoxTimer(this, restartMsgbox, 5000);
 
     runOnNewThread([=] {
+#ifdef Q_OS_WIN
+        if (NekoGui::dataStore->spmode_vpn && NekoGui::dataStore->vpn_internal_tun) {
+            QStringList proxiedApps;
+            auto collectRules = [&](const QString &raw) {
+                for (const auto &v: QString2QJsonObject(raw).value("rules").toArray()) {
+                    auto rule = v.toObject();
+                    const auto out = rule.value("outbound").toString();
+                    if (out != QStringLiteral("proxy") && !out.startsWith(QStringLiteral("p-"))) continue;
+                    for (const auto &key: {QStringLiteral("process_name"), QStringLiteral("process_path")}) {
+                        for (const auto &item: rule.value(key).toArray()) {
+                            auto name = item.toString().trimmed();
+                            if (!name.isEmpty()) proxiedApps << name;
+                        }
+                    }
+                }
+            };
+            if (NekoGui::dataStore->routing) collectRules(NekoGui::dataStore->routing->custom);
+            collectRules(NekoGui::dataStore->custom_route_global);
+            if (NekoGui::dataStore->vpn_rule_white) {
+                for (const auto &line: NekoGui::dataStore->vpn_rule_process.split('\n')) {
+                    auto name = line.trimmed();
+                    if (!name.isEmpty() && !name.startsWith('#')) proxiedApps << name;
+                }
+            }
+            auto armed = NekoGui_sys::KillSwitch::Arm(proxiedApps);
+            MW_show_log(armed.message);
+            if (!armed.ok) {
+                runOnUiThread([=] {
+                    MessageBoxWarning(software_name, armed.message);
+                });
+                unlockStarting();
+                runOnUiThread([=] {
+                    restartMsgboxTimer->cancel();
+                    restartMsgboxTimer->deleteLater();
+                    restartMsgbox->deleteLater();
+                });
+                return;
+            }
+        } else {
+            NekoGui_sys::KillSwitch::Disarm();
+        }
+#endif
         // stop current running
         if (NekoGui::dataStore->started_id >= 0) {
-            runOnUiThread([=] { neko_stop(false, true); });
+            runOnUiThread([=] { neko_stop(false, true, false); });
             sem_stopped.acquire();
         }
         if (action_cancelled) {
             MW_show_log("<<<<<<<< " + tr("Start cancelled"));
+#ifdef Q_OS_WIN
+            NekoGui_sys::KillSwitch::Disarm();
+#endif
             unlockStarting();
             runOnUiThread([=] {
                 restartMsgboxTimer->cancel();
@@ -431,6 +479,14 @@ void MainWindow::neko_start(int _id) {
         MW_show_log(">>>>>>>> " + tr("Starting profile %1").arg(ent->bean->DisplayTypeAndName()));
         if (!neko_start_stage2()) {
             MW_show_log("<<<<<<<< " + tr("Failed to start profile %1").arg(ent->bean->DisplayTypeAndName()));
+#ifdef Q_OS_WIN
+            NekoGui_sys::KillSwitch::Disarm();
+            runOnUiThread([=] { refresh_status(); });
+#endif
+        } else {
+#ifdef Q_OS_WIN
+            NekoGui_sys::KillSwitch::Refresh();
+#endif
         }
         unlockStarting();
         // cancel timeout
@@ -448,7 +504,7 @@ void MainWindow::neko_start(int _id) {
     });
 }
 
-void MainWindow::neko_stop(bool crash, bool sem) {
+void MainWindow::neko_stop(bool crash, bool sem, bool releaseKillSwitch) {
     auto id = NekoGui::dataStore->started_id;
     if (id < 0) {
         if (sem) sem_stopped.release();
@@ -518,6 +574,12 @@ void MainWindow::neko_stop(bool crash, bool sem) {
     auto restartMsgboxTimer = new MessageBoxTimer(this, restartMsgbox, 5000);
 
     runOnNewThread([=] {
+#ifdef Q_OS_WIN
+        if (!crash && releaseKillSwitch) {
+            NekoGui_sys::KillSwitch::Disarm();
+            runOnUiThread([=] { refresh_status(); });
+        }
+#endif
         // do stop
         MW_show_log(">>>>>>>> " + tr("Stopping profile %1").arg(running->bean->DisplayTypeAndName()));
         if (!neko_stop_stage2()) {

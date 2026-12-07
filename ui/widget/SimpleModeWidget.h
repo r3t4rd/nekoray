@@ -6,6 +6,7 @@
 #include <QPixmap>
 #include <QList>
 #include <QVector>
+#include <QJsonArray>
 
 
 
@@ -15,7 +16,10 @@ class QScrollArea;
 class QVBoxLayout;
 class QHBoxLayout;
 class QFrame;
+class QCheckBox;
+class QSplitter;
 class TrafficSparkline;
+class DetailsPanel;
 
 
 
@@ -39,6 +43,10 @@ public:
     [[nodiscard]] bool isConnectionBusy() const;
     void pushTrafficSample(qint64 proxyUpRate, qint64 proxyDownRate,
                            qint64 directUpRate, qint64 directDownRate);
+    void updateConnections(const QJsonArray &arr);
+    void appendAutoFixLog(const QString &line);
+    void setSidePanelOpen(bool open);
+    [[nodiscard]] bool isSidePanelOpen() const;
 
 
 
@@ -49,8 +57,10 @@ signals:
     void requestEditRules();
     void requestCheckUpdate();
     void requestUrlTest();
+    void requestToggleKillDrop();
     void requestPasteFromClipboard();
     void requestSelectGroup(int groupId);
+    void requestSidePanel(bool open);
 
 
 
@@ -93,6 +103,8 @@ private:
     QPushButton *bgBtn = nullptr;
     QPushButton *rulesBtn = nullptr;
     QPushButton *testBtn = nullptr;
+    QPushButton *dropBtn = nullptr;
+    QPushButton *statsBtn = nullptr;
 
 
 
@@ -131,4 +143,17 @@ private:
     QVector<double> proxyDownHist;
     QVector<double> directUpHist;
     QVector<double> directDownHist;
+
+    QFrame *sidePanel = nullptr;
+    QWidget *sideGrip = nullptr;
+    DetailsPanel *sideDetails = nullptr;
+    QCheckBox *autoFixBox = nullptr;
+    QLabel *autoFixLog = nullptr;
+    bool sideOpen = false;
+    bool sideDragging = false;
+    int sideW = 420;
+    int sideDragStartX = 0;
+    int sideDragStartW = 420;
+    static constexpr int kSideMin = 260;
+    static constexpr int kSideMax = 920;
 };

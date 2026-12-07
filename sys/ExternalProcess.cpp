@@ -136,7 +136,7 @@ namespace NekoGui_sys {
                 if (coreRestartTimer.isValid()) {
                     if (coreRestartTimer.restart() < 10 * 1000) {
                         coreRestartTimer = QElapsedTimer();
-                        MW_show_log("[Error] " + QObject::tr("Core exits too frequently, stop automatic restart this profile."));
+                        MW_show_log("[Error] " + QObject::tr("Core exits too frequently, stop automatic restart this profile. Proxied apps stay blocked until you disconnect."));
                         return;
                     }
                 } else {

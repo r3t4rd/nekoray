@@ -1,6 +1,6 @@
 #include "DetailsPanel.h"
 
-#include "main/NekoGui_Utils.hpp"
+#include "main/NekoGui.hpp"
 
 #include <QHBoxLayout>
 #include <QVBoxLayout>
@@ -10,7 +10,11 @@
 #include <QMap>
 #include <QSet>
 #include <QScrollBar>
+#include <QAbstractItemView>
 #include <QJsonObject>
+#include <QJsonDocument>
+#include <QColor>
+#include <QBrush>
 #include <algorithm>
 #include <functional>
 
@@ -25,6 +29,10 @@ struct AggNode {
     int active = 0;
     int total = 0;
     QString tag;
+    int fail = 0;
+    int wait = 0;
+    int ok = 0;
+    QString error;
     QMap<QString, AggNode> children;
 };
 
@@ -68,8 +76,31 @@ void addConn(AggNode &root, const QStringList &path, const QJsonObject &obj) {
         if (last > cur->lastSeen) cur->lastSeen = last;
         cur->total += 1;
         if (obj["Active"].toBool()) cur->active += 1;
-        // Outbound on every level (FQDN included), not only the IP leaf
         mergeTag(cur, tag);
+
+        QString state = obj.value("State").toString();
+        if (state.isEmpty()) {
+            const qint64 up = obj["Upload"].toVariant().toLongLong();
+            const qint64 down = obj["Download"].toVariant().toLongLong();
+            const bool active = obj["Active"].toBool();
+            const auto net = obj.value("Network").toString().toLower();
+            if (up + down > 0) state = QStringLiteral("ok");
+            else if (active) state = QStringLiteral("wait");
+            else if (net == QStringLiteral("tcp")) {
+                const qint64 start = obj["Start"].toVariant().toLongLong();
+                qint64 end = obj["End"].toVariant().toLongLong();
+                if (end <= 0) end = QDateTime::currentSecsSinceEpoch();
+                state = (end - start <= 12) ? QStringLiteral("fail") : QStringLiteral("idle");
+            } else {
+                state = QStringLiteral("idle");
+            }
+        }
+        if (state == QStringLiteral("fail")) cur->fail += 1;
+        else if (state == QStringLiteral("wait")) cur->wait += 1;
+        else if (state == QStringLiteral("ok")) cur->ok += 1;
+        auto err = obj.value("Error").toString();
+        if (err.isEmpty() && state == QStringLiteral("fail")) err = QObject::tr("no response");
+        if (!err.isEmpty()) cur->error = err;
     }
 }
 
@@ -102,8 +133,19 @@ void fillTree(QTreeWidget *tree, QTreeWidgetItem *parent, AggNode &node, int sor
         else prefix = QObject::tr("IP: ");
 
         QString status;
-        if (c->active > 0) status = QObject::tr("%1 active").arg(c->active);
-        else status = QObject::tr("idle");
+        QColor color(180, 180, 180);
+        if (c->fail > 0 && c->ok == 0) {
+            status = c->error.isEmpty() ? QObject::tr("error") : c->error;
+            color = QColor(232, 80, 80);
+        } else if (c->wait > 0 && c->ok == 0) {
+            status = QObject::tr("connecting");
+            color = QColor(240, 200, 74);
+        } else if (c->active > 0 || c->ok > 0) {
+            status = c->active > 0 ? QObject::tr("%1 active").arg(c->active) : QObject::tr("ok");
+            color = QColor(62, 207, 142);
+        } else {
+            status = QObject::tr("idle");
+        }
 
         const QString pathKey = parentPath.isEmpty() ? c->key : (parentPath + QChar(1) + c->key);
         item->setData(0, Qt::UserRole, pathKey);
@@ -112,7 +154,9 @@ void fillTree(QTreeWidget *tree, QTreeWidgetItem *parent, AggNode &node, int sor
         item->setText(2, status);
         item->setText(3, fmtLast(c->lastSeen));
         item->setText(4, fmtTraffic(c->upload, c->download));
-        item->setToolTip(0, c->title);
+        item->setToolTip(0, c->error.isEmpty() ? c->title : (c->title + QStringLiteral("\n") + c->error));
+        item->setForeground(0, color);
+        item->setForeground(2, color);
 
         if (expandedKeys.contains(pathKey)) {
             item->setExpanded(true);
@@ -161,12 +205,11 @@ QSet<QString> collectExpandedKeys(QTreeWidget *tree) {
 
 } // namespace
 
-DetailsPanel::DetailsPanel(QWidget *parent) : QWidget(parent) {
+DetailsPanel::DetailsPanel(QWidget *parent, const QString &persistKey_) : QWidget(parent), persistKey(persistKey_) {
     auto *layout = new QVBoxLayout(this);
     layout->setContentsMargins(4, 4, 4, 4);
     layout->setSpacing(4);
 
-    auto *bar = new QHBoxLayout;
     searchEdit = new QLineEdit(this);
     searchEdit->setPlaceholderText(tr("Search process / FQDN / IP…"));
     searchEdit->setClearButtonEnabled(true);
@@ -183,11 +226,14 @@ DetailsPanel::DetailsPanel(QWidget *parent) : QWidget(parent) {
 
     activeOnly = new QCheckBox(tr("Active only"), this);
 
-    bar->addWidget(searchEdit, 1);
-    bar->addWidget(groupCombo);
-    bar->addWidget(sortCombo);
-    bar->addWidget(activeOnly);
-    layout->addLayout(bar);
+    auto *row2 = new QHBoxLayout;
+    row2->setContentsMargins(0, 0, 0, 0);
+    row2->setSpacing(4);
+    row2->addWidget(groupCombo, 1);
+    row2->addWidget(sortCombo, 1);
+    row2->addWidget(activeOnly);
+    layout->addWidget(searchEdit);
+    layout->addLayout(row2);
 
     tree = new QTreeWidget(this);
     tree->setHeaderLabels({tr("Name"), tr("Outbound"), tr("Status"), tr("Last"), tr("Traffic")});
@@ -195,21 +241,94 @@ DetailsPanel::DetailsPanel(QWidget *parent) : QWidget(parent) {
     tree->setAlternatingRowColors(true);
     tree->setRootIsDecorated(true);
     tree->setAnimated(true);
-    tree->header()->setStretchLastSection(false);
-    tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
-    tree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    tree->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
-    tree->header()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
-    tree->header()->setSectionResizeMode(4, QHeaderView::ResizeToContents);
+    tree->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    tree->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+    auto *hdr = tree->header();
+    hdr->setStretchLastSection(false);
+    hdr->setSectionsMovable(true);
+    hdr->setSectionsClickable(true);
+    hdr->setFirstSectionMovable(true);
+    hdr->setMinimumSectionSize(40);
+    hdr->setDefaultSectionSize(88);
+    for (int i = 0; i < 5; ++i) {
+        hdr->setSectionResizeMode(i, QHeaderView::Interactive);
+    }
+    tree->setColumnWidth(0, 170);
+    tree->setColumnWidth(1, 80);
+    tree->setColumnWidth(2, 90);
+    tree->setColumnWidth(3, 64);
+    tree->setColumnWidth(4, 110);
     layout->addWidget(tree, 1);
 
     summary = new QLabel(this);
+    summary->setWordWrap(true);
     layout->addWidget(summary);
 
     connect(searchEdit, &QLineEdit::textChanged, this, &DetailsPanel::rebuildTree);
-    connect(groupCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &DetailsPanel::rebuildTree);
-    connect(sortCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &DetailsPanel::rebuildTree);
-    connect(activeOnly, &QCheckBox::toggled, this, &DetailsPanel::rebuildTree);
+    connect(groupCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [=] {
+        schedulePersist();
+        rebuildTree();
+    });
+    connect(sortCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [=] {
+        schedulePersist();
+        rebuildTree();
+    });
+    connect(activeOnly, &QCheckBox::toggled, this, [=] {
+        schedulePersist();
+        rebuildTree();
+    });
+    persistTimer = new QTimer(this);
+    persistTimer->setSingleShot(true);
+    persistTimer->setInterval(400);
+    connect(persistTimer, &QTimer::timeout, this, &DetailsPanel::persistUi);
+    connect(hdr, &QHeaderView::sectionResized, this, &DetailsPanel::schedulePersist);
+    connect(hdr, &QHeaderView::sectionMoved, this, &DetailsPanel::schedulePersist);
+
+    restoreUi();
+}
+
+void DetailsPanel::schedulePersist() {
+    if (restoringUi) return;
+    persistTimer->start();
+}
+
+void DetailsPanel::restoreUi() {
+    if (persistKey.isEmpty() || !NekoGui::dataStore) return;
+    QString raw;
+    if (persistKey == QStringLiteral("simple_details_ui")) raw = NekoGui::dataStore->simple_details_ui;
+    else raw = NekoGui::dataStore->details_ui;
+    if (raw.trimmed().isEmpty()) return;
+
+    restoringUi = true;
+    auto obj = QString2QJsonObject(raw);
+    const int g = obj.value("group").toInt(-1);
+    const int s = obj.value("sort").toInt(-1);
+    if (g >= 0 && g < groupCombo->count()) groupCombo->setCurrentIndex(g);
+    if (s >= 0 && s < sortCombo->count()) sortCombo->setCurrentIndex(s);
+    if (obj.contains("active")) activeOnly->setChecked(obj.value("active").toBool());
+    const auto hdrB64 = obj.value("header").toString();
+    if (!hdrB64.isEmpty()) {
+        tree->header()->restoreState(QByteArray::fromBase64(hdrB64.toUtf8()));
+    }
+    restoringUi = false;
+}
+
+void DetailsPanel::persistUi() {
+    if (restoringUi || persistKey.isEmpty() || !NekoGui::dataStore) return;
+    QJsonObject obj;
+    obj["group"] = groupCombo->currentIndex();
+    obj["sort"] = sortCombo->currentIndex();
+    obj["active"] = activeOnly->isChecked();
+    obj["header"] = QString::fromUtf8(tree->header()->saveState().toBase64());
+    const auto json = QJsonObject2QString(obj, true);
+    if (persistKey == QStringLiteral("simple_details_ui")) {
+        if (NekoGui::dataStore->simple_details_ui == json) return;
+        NekoGui::dataStore->simple_details_ui = json;
+    } else {
+        if (NekoGui::dataStore->details_ui == json) return;
+        NekoGui::dataStore->details_ui = json;
+    }
+    NekoGui::dataStore->Save();
 }
 
 void DetailsPanel::updateConnections(const QJsonArray &arr) {

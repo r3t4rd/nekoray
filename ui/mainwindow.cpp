@@ -21,11 +21,14 @@
 #include "ui/widget/StatsPanel.h"
 #include "ui/widget/SimpleModeWidget.h"
 #include "ui/widget/SimpleRouteEditor.h"
+#include "ui/widget/RouteAutoTuner.h"
 
 #include "3rdparty/fix_old_qt.h"
 #include "3rdparty/qrcodegen.hpp"
 #include "3rdparty/VT100Parser.hpp"
 #include "3rdparty/qv2ray/v2/components/proxy/QvProxyConfigurator.hpp"
+#include <QTcpSocket>
+#include <QTimer>
 
 #ifndef NKR_NO_ZXING
 #include "3rdparty/ZxingQtReader.hpp"
@@ -33,6 +36,7 @@
 
 #ifdef Q_OS_WIN
 #include "3rdparty/WinCommander.hpp"
+#include "sys/windows/KillSwitch.hpp"
 #else
 #ifdef Q_OS_LINUX
 #include "sys/linux/LinuxCap.h"
@@ -130,6 +134,8 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), ui(new Ui::MainWi
     ui->down_tab->addTab(detailsPanel, tr("Details"));
     ui->down_tab->addTab(statsPanel, tr("Stats"));
     NekoGui::dataStore->connection_statistics = true;
+    SimpleRouteEditor::MigrateSharedRules();
+    if (pageRoutes) pageRoutes->ReloadFromDatastore();
 
     // Simple / Advanced UI mode
     simpleMode = new SimpleModeWidget(ui->centralwidget);
@@ -141,27 +147,11 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), ui(new Ui::MainWi
         simpleMode->reloadBackground();
     });
     connect(simpleMode, &SimpleModeWidget::requestEditRules, this, [=] {
-        // Merge scheme Custom Route + Custom Route (global) — users often edit either one
-        auto mergeRouteJson = [](const QString &a, const QString &b) -> QString {
-            QJsonArray rules;
-            auto take = [&](const QString &raw) {
-                auto obj = QString2QJsonObject(raw.trimmed().isEmpty() ? QStringLiteral("{\"rules\":[]}") : raw);
-                for (const auto &v: obj.value("rules").toArray()) rules += v;
-            };
-            take(a);
-            take(b);
-            return QJsonObject2QString(QJsonObject{{"rules", rules}}, false);
-        };
         SimpleRouteEditor dlg(this);
-        dlg.loadFromJson(mergeRouteJson(NekoGui::dataStore->routing->custom,
-                                        NekoGui::dataStore->custom_route_global));
+        dlg.loadFromDatastore();
         if (dlg.exec() != QDialog::Accepted) return;
-        const QString out = dlg.toJson();
-        // Keep a single source to avoid ConfigBuilder applying the same rules twice
-        NekoGui::dataStore->routing->custom = out;
-        NekoGui::dataStore->custom_route_global = QStringLiteral("{\"rules\": []}");
-        NekoGui::dataStore->routing->Save();
-        NekoGui::dataStore->Save();
+        dlg.saveToDatastore();
+        if (pageRoutes) pageRoutes->ReloadFromDatastore();
         MW_dialog_message("", "UpdateDataStore,RouteChanged");
     });
     connect(simpleMode, &SimpleModeWidget::requestCheckUpdate, this, [=] {
@@ -170,9 +160,38 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), ui(new Ui::MainWi
     connect(simpleMode, &SimpleModeWidget::requestUrlTest, this, [=] {
         speedtest_current_group(1, true);
     });
+    connect(simpleMode, &SimpleModeWidget::requestToggleKillDrop, this, [=] {
+#ifdef Q_OS_WIN
+        if (!NekoGui_sys::KillSwitch::IsArmed()) {
+            MW_show_log(tr("Connect in TUN mode first. The drill only blocks apps that are already in the kill switch."));
+            return;
+        }
+        const bool next = !NekoGui_sys::KillSwitch::IsEmulating();
+        NekoGui_sys::KillSwitch::SetEmulating(next);
+        MW_show_log(next ? tr("Kill switch drill on: proxied apps cannot connect. Direct apps are unchanged. Press Restore to lift it.")
+                        : tr("Kill switch drill off."));
+        refresh_status();
+#else
+        MW_show_log(tr("Kill switch drill is Windows-only."));
+#endif
+    });
     connect(simpleMode, &SimpleModeWidget::requestPasteFromClipboard, this,
             &MainWindow::on_menu_add_from_clipboard_triggered);
     connect(simpleMode, &SimpleModeWidget::requestSelectGroup, this, &MainWindow::show_group);
+    connect(simpleMode, &SimpleModeWidget::requestSidePanel, this, [=](bool open) {
+        NekoGui::dataStore->ui_simple_side_panel = open;
+        NekoGui::dataStore->Save();
+        if (!NekoGui::dataStore->ui_simple_mode) return;
+        if (open) {
+            setMinimumSize(360, 560);
+            setMaximumSize(1100, 900);
+            resize(qMax(width(), 860), height());
+        } else {
+            setMinimumSize(360, 560);
+            setMaximumSize(520, 820);
+            resize(qMin(width(), 412), height());
+        }
+    });
     connect(simpleMode, &SimpleModeWidget::requestPowerToggle, this, [=](bool turnOn, int profileId) {
         if (simpleMode->isConnectionBusy()) return;
         if (turnOn) {
@@ -210,6 +229,17 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), ui(new Ui::MainWi
                 refresh_status();
             }
             neko_stop();
+        }
+    });
+
+    routeAutoTuner = new RouteAutoTuner(this);
+    connect(routeAutoTuner, &RouteAutoTuner::logLine, this, [=](const QString &line) {
+        if (simpleMode) simpleMode->appendAutoFixLog(line);
+        show_log_impl(QStringLiteral("[auto-route] ") + line);
+    });
+    connect(routeAutoTuner, &RouteAutoTuner::rulesApplied, this, [=] {
+        if (NekoGui::dataStore->started_id >= 0) {
+            neko_start(NekoGui::dataStore->started_id);
         }
     });
 
@@ -522,6 +552,11 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), ui(new Ui::MainWi
             setup_grpc();
         },
         DS_cores);
+
+    auto *health = new QTimer(this);
+    health->setInterval(1000);
+    connect(health, &QTimer::timeout, this, &MainWindow::pollCoreHealth);
+    health->start();
 
     // Remember system proxy
     if (NekoGui::dataStore->remember_enable || NekoGui::dataStore->flag_restart_tun_on) {
@@ -1081,10 +1116,15 @@ void MainWindow::applyUiMode(bool simple) {
         simpleMode->refreshPowerState();
         simpleMode->setFocus(Qt::OtherFocusReason);
 
-        // Portrait window ~824:1280
+        // Portrait window ~824:1280; widen when connection stats side panel is open
         setMinimumSize(360, 560);
-        setMaximumSize(520, 820);
-        resize(412, 640);
+        if (simpleMode->isSidePanelOpen()) {
+            setMaximumSize(1100, 900);
+            resize(860, 640);
+        } else {
+            setMaximumSize(520, 820);
+            resize(412, 640);
+        }
     } else {
         if (simpleMode) simpleMode->hide();
         if (navColumn) navColumn->show();
@@ -1103,6 +1143,7 @@ void MainWindow::applyUiMode(bool simple) {
             resize(advancedSizeHint);
         }
         navigateTo("proxies");
+        if (pageRoutes) pageRoutes->ReloadFromDatastore();
     }
 }
 
@@ -1259,6 +1300,9 @@ void MainWindow::neko_set_spmode_vpn(bool enable, bool save) {
                 }
             }
         } else {
+#ifdef Q_OS_WIN
+            NekoGui_sys::KillSwitch::Disarm();
+#endif
             if (NekoGui::dataStore->vpn_internal_tun) {
                 // current core is sing-box
             } else {
@@ -1330,6 +1374,14 @@ void MainWindow::refresh_status(const QString &traffic_update) {
     } else {
         ui->label_running->setToolTip({});
     }
+#ifdef Q_OS_WIN
+    if (NekoGui_sys::KillSwitch::IsArmed()) {
+        ui->label_running->setToolTip(NekoGui_sys::KillSwitch::Status());
+        if (NekoGui_sys::KillSwitch::BlocksNow()) {
+            ui->label_running->setText(tr("Kill switch: proxied apps blocked"));
+        }
+    }
+#endif
 
     if (simpleMode && simpleMode->isVisible()) {
         simpleMode->refreshPowerState();
@@ -2154,6 +2206,8 @@ void MainWindow::refresh_connection_list(const QJsonArray &arr) {
         filtered += item;
     }
     if (detailsPanel) detailsPanel->updateConnections(filtered);
+    if (simpleMode) simpleMode->updateConnections(filtered);
+    if (routeAutoTuner) routeAutoTuner->ingest(filtered);
 }
 
 void MainWindow::updateTrafficCharts(qint64 proxyUpRate, qint64 proxyDownRate,
@@ -2305,4 +2359,39 @@ bool MainWindow::StopVPNProcess(bool unconditional) {
         return ok;
     }
     return true;
+}
+
+void MainWindow::pollCoreHealth() {
+#ifdef Q_OS_WIN
+    if (NekoGui_sys::KillSwitch::IsArmed()) {
+        NekoGui_sys::KillSwitch::Refresh();
+        if (!NekoGui::dataStore->core_running) refresh_status();
+    }
+#endif
+    if (coreHealthBusy) return;
+    if (core_process == nullptr || core_process->state() != QProcess::Running) {
+        coreHealthMisses = 0;
+        return;
+    }
+    if (!NekoGui::dataStore->core_running || NekoGui::dataStore->started_id < 0) return;
+
+    coreHealthBusy = true;
+    const int port = NekoGui::dataStore->core_port;
+    runOnNewThread([this, port] {
+        QTcpSocket sock;
+        sock.connectToHost(QHostAddress::LocalHost, port);
+        const bool ok = sock.waitForConnected(400);
+        sock.abort();
+        runOnUiThread([this, ok] {
+            coreHealthBusy = false;
+            if (ok || core_process == nullptr || core_process->state() != QProcess::Running) {
+                if (ok) coreHealthMisses = 0;
+                return;
+            }
+            if (++coreHealthMisses < 3) return;
+            coreHealthMisses = 0;
+            MW_show_log(tr("Core is not responding. Restarting it. Outbound stays blocked until the tunnel is back."));
+            core_process->kill();
+        });
+    });
 }

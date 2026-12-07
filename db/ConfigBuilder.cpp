@@ -664,7 +664,9 @@ namespace NekoGui {
             inboundObj["auto_route"] = true;
             inboundObj["mtu"] = dataStore->vpn_mtu;
             inboundObj["stack"] = Preset::SingBox::VpnImplementation.value(dataStore->vpn_implementation);
-            inboundObj["strict_route"] = dataStore->vpn_strict_route;
+            // Always on: if the tunnel interface is up but the outbound dial fails,
+            // sing-box drops the packet instead of sending it out the physical NIC.
+            inboundObj["strict_route"] = true;
             QJsonArray tunAddress;
             tunAddress += "172.19.0.1/28";
             if (dataStore->vpn_ipv6) tunAddress += "fdfe:dcba:9876::1/126";
@@ -1043,6 +1045,32 @@ namespace NekoGui {
         QJsonArray normalizedRules;
         QJSONARRAY_ADD(normalizedRules, bucketServerSites)
         QJSONARRAY_ADD(normalizedRules, bucketServerApps)
+        if (!status->forTest && dataStore->route_auto_debug) {
+            auto autoObj = QString2QJsonObject(dataStore->auto_route_rules);
+            QJsonArray domains;
+            QJsonArray ips;
+            auto collect = [&](const QString &key, QJsonArray *out) {
+                for (const auto &v: autoObj.value(key).toArray()) {
+                    auto s = v.toString().trimmed().toLower();
+                    if (!s.isEmpty()) *out += s;
+                }
+            };
+            collect(QStringLiteral("proxy"), &domains);
+            collect(QStringLiteral("proxy_ip"), &ips);
+            if (!domains.isEmpty()) {
+                normalizedRules += QJsonObject{{"domain_suffix", domains}, {"outbound", QStringLiteral("proxy")}};
+            }
+            if (!ips.isEmpty()) {
+                QJsonArray cidrs;
+                for (const auto &v: ips) {
+                    auto s = v.toString();
+                    if (s.contains(':')) cidrs += s + QStringLiteral("/128");
+                    else if (!s.contains('/')) cidrs += s + QStringLiteral("/32");
+                    else cidrs += s;
+                }
+                normalizedRules += QJsonObject{{"ip_cidr", cidrs}, {"outbound", QStringLiteral("proxy")}};
+            }
+        }
         QJSONARRAY_ADD(normalizedRules, bucketSites)
         QJSONARRAY_ADD(normalizedRules, bucketApps)
         QJSONARRAY_ADD(normalizedRules, bucketOther)
@@ -1118,7 +1146,7 @@ namespace NekoGui {
                           .replace("%MTU%", Int2String(dataStore->vpn_mtu))
                           .replace("%STACK%", Preset::SingBox::VpnImplementation.value(dataStore->vpn_implementation))
                           .replace("%TUN_NAME%", genTunName())
-                          .replace("%STRICT_ROUTE%", dataStore->vpn_strict_route ? "true" : "false")
+                          .replace("%STRICT_ROUTE%", "true")
                           .replace("%FINAL_OUT%", no_match_out)
                           .replace("%DNS_ADDRESS%", BOX_UNDERLYING_DNS)
                           .replace("%FAKE_DNS_INBOUND%", dataStore->fake_dns ? "tun-in" : "empty")

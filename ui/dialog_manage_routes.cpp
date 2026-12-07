@@ -102,6 +102,13 @@ void DialogManageRoutes::setSection(int tabIndex) {
     }
 }
 
+void DialogManageRoutes::ReloadFromDatastore() {
+    CACHE.custom_route_global = NekoGui::dataStore->custom_route_global;
+    if (NekoGui::dataStore->routing) {
+        REFRESH_ACTIVE_ROUTING(NekoGui::dataStore->active_routing, NekoGui::dataStore->routing.get())
+    }
+}
+
 void DialogManageRoutes::openCustomRouteEditor(bool global) {
     setSection(2);
     if (global) {
