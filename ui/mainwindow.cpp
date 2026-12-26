@@ -27,7 +27,7 @@
 #include "3rdparty/qrcodegen.hpp"
 #include "3rdparty/VT100Parser.hpp"
 #include "3rdparty/qv2ray/v2/components/proxy/QvProxyConfigurator.hpp"
-#include <QTcpSocket>
+#include "rpc/gRPC.h"
 #include <QTimer>
 
 #ifndef NKR_NO_ZXING
@@ -539,6 +539,10 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), ui(new Ui::MainWi
     args.push_back(Int2String(NekoGui::dataStore->core_port));
     if (NekoGui::dataStore->flag_debug) args.push_back("-debug");
 
+    // Keep the timer's lifetime tied to the window. Run process checks on DS_cores.
+    auto *health = new QTimer(this);
+    health->start(1000);
+
     // Start core
     runOnUiThread(
         [=] {
@@ -550,13 +554,9 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), ui(new Ui::MainWi
             // Setup
             core_process->Start();
             setup_grpc();
+            connect(health, &QTimer::timeout, core_process, [this] { pollCoreHealth(); });
         },
         DS_cores);
-
-    auto *health = new QTimer(this);
-    health->setInterval(1000);
-    connect(health, &QTimer::timeout, this, &MainWindow::pollCoreHealth);
-    health->start();
 
     // Remember system proxy
     if (NekoGui::dataStore->remember_enable || NekoGui::dataStore->flag_restart_tun_on) {
@@ -2365,33 +2365,44 @@ void MainWindow::pollCoreHealth() {
 #ifdef Q_OS_WIN
     if (NekoGui_sys::KillSwitch::IsArmed()) {
         NekoGui_sys::KillSwitch::Refresh();
-        if (!NekoGui::dataStore->core_running) refresh_status();
+        if (!NekoGui::dataStore->core_running) QTimer::singleShot(0, this, [this] { refresh_status(); });
     }
 #endif
+#ifndef NKR_NO_GRPC
     if (coreHealthBusy) return;
-    if (core_process == nullptr || core_process->state() != QProcess::Running) {
+    const auto pid = core_process->processId();
+    const int profile = NekoGui::dataStore->started_id;
+    if (!canProbeCore(pid, profile)) {
         coreHealthMisses = 0;
         return;
     }
-    if (!NekoGui::dataStore->core_running || NekoGui::dataStore->started_id < 0) return;
+    if (coreHealthPid != pid || coreHealthProfile != profile) {
+        coreHealthPid = pid;
+        coreHealthProfile = profile;
+        coreHealthMisses = 0;
+    }
 
     coreHealthBusy = true;
-    const int port = NekoGui::dataStore->core_port;
-    runOnNewThread([this, port] {
-        QTcpSocket sock;
-        sock.connectToHost(QHostAddress::LocalHost, port);
-        const bool ok = sock.waitForConnected(400);
-        sock.abort();
-        runOnUiThread([this, ok] {
+    runOnNewThread([this, pid, profile] {
+        const bool ok = NekoGui_rpc::defaultClient->KeepAlive();
+        QTimer::singleShot(0, core_process, [this, pid, profile, ok] {
             coreHealthBusy = false;
-            if (ok || core_process == nullptr || core_process->state() != QProcess::Running) {
-                if (ok) coreHealthMisses = 0;
+            if (ok || !canProbeCore(pid, profile)) {
+                coreHealthMisses = 0;
                 return;
             }
             if (++coreHealthMisses < 3) return;
             coreHealthMisses = 0;
-            MW_show_log(tr("Core is not responding. Restarting it. Outbound stays blocked until the tunnel is back."));
+            MW_show_log(tr("Core missed three gRPC health checks. Restarting it."));
             core_process->kill();
         });
     });
+#endif
+}
+
+bool MainWindow::canProbeCore(qint64 pid, int profile) const {
+    return pid > 0 && profile >= 0 && !mu_starting_held && !mu_stopping_held &&
+           !NekoGui::dataStore->prepare_exit && NekoGui::dataStore->core_running &&
+           core_process->state() == QProcess::Running && core_process->processId() == pid &&
+           NekoGui::dataStore->started_id == profile;
 }

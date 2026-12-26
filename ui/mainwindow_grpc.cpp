@@ -416,6 +416,8 @@ void MainWindow::neko_start(int _id) {
 
     runOnNewThread([=] {
 #ifdef Q_OS_WIN
+        // A retry or profile switch inherits the previous session's protection.
+        const bool wasArmed = NekoGui_sys::KillSwitch::IsArmed();
         if (NekoGui::dataStore->spmode_vpn && NekoGui::dataStore->vpn_internal_tun) {
             QStringList proxiedApps;
             auto collectRules = [&](const QString &raw) {
@@ -465,7 +467,8 @@ void MainWindow::neko_start(int _id) {
         if (action_cancelled) {
             MW_show_log("<<<<<<<< " + tr("Start cancelled"));
 #ifdef Q_OS_WIN
-            NekoGui_sys::KillSwitch::Disarm();
+            if (!wasArmed) NekoGui_sys::KillSwitch::Disarm();
+            runOnUiThread([=] { refresh_status(); });
 #endif
             unlockStarting();
             runOnUiThread([=] {
@@ -480,7 +483,7 @@ void MainWindow::neko_start(int _id) {
         if (!neko_start_stage2()) {
             MW_show_log("<<<<<<<< " + tr("Failed to start profile %1").arg(ent->bean->DisplayTypeAndName()));
 #ifdef Q_OS_WIN
-            NekoGui_sys::KillSwitch::Disarm();
+            if (!wasArmed) NekoGui_sys::KillSwitch::Disarm();
             runOnUiThread([=] { refresh_status(); });
 #endif
         } else {
@@ -507,6 +510,14 @@ void MainWindow::neko_start(int _id) {
 void MainWindow::neko_stop(bool crash, bool sem, bool releaseKillSwitch) {
     auto id = NekoGui::dataStore->started_id;
     if (id < 0) {
+#ifdef Q_OS_WIN
+        // A crash clears the profile id before the user can press Stop.
+        if (!crash && releaseKillSwitch && !mu_starting_held && NekoGui_sys::KillSwitch::IsArmed()) {
+            QTimer::singleShot(0, core_process, [core = core_process] { core->start_profile_when_core_is_up = -1; });
+            NekoGui_sys::KillSwitch::Disarm();
+            refresh_status();
+        }
+#endif
         if (sem) sem_stopped.release();
         return;
     }
