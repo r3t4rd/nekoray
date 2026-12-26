@@ -213,6 +213,13 @@ namespace NekoGui_rpc {
         default_grpc_channel->Call("Exit", request, &reply, 500);
     }
 
+    bool Client::KeepAlive() {
+        // An empty tag doesn't consume traffic counters for any configured outbound.
+        libcore::QueryStatsReq request;
+        libcore::QueryStatsResp reply;
+        return default_grpc_channel->Call("QueryStats", request, &reply, 1500) == QNetworkReply::NoError;
+    }
+
     QString Client::Start(bool *rpcOK, const libcore::LoadConfigReq &request) {
         libcore::ErrorResp reply;
         auto status = default_grpc_channel->Call("Start", request, &reply);

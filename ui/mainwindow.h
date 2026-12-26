@@ -176,7 +176,7 @@ private:
     QShortcut *shortcut_ctrl_f = new QShortcut(QKeySequence("Ctrl+F"), this);
     QShortcut *shortcut_esc = new QShortcut(QKeySequence("Esc"), this);
     //
-    NekoGui_sys::CoreProcess *core_process;
+    NekoGui_sys::CoreProcess *core_process = nullptr;
     qint64 vpn_pid = 0;
     //
     bool qvLogAutoScoll = true;
@@ -250,8 +250,11 @@ private:
     void HotkeyEvent(const QString &key);
 
     void pollCoreHealth();
+    bool canProbeCore(qint64 pid, int profile) const;
 
     bool coreHealthBusy = false;
+    qint64 coreHealthPid = 0;
+    int coreHealthProfile = -1;
     int coreHealthMisses = 0;
 
     bool StartVPNProcess();
