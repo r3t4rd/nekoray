@@ -65,28 +65,39 @@ bool addFilter(const FWPM_FILTER0 &filter) {
     return true;
 }
 
-QStringList runningPaths(const QStringList &names) {
+bool runningPaths(const QStringList &names, QStringList &paths) {
     QSet<QString> wanted;
+    QSet<QString> executables;
     for (const auto &name: names) {
         auto key = name.trimmed().toLower();
-        if (!key.isEmpty()) wanted.insert(key);
+        if (key.isEmpty()) continue;
+        key.replace('/', '\\');
+        wanted.insert(key);
+        executables.insert(key.section('\\', -1));
     }
-    QStringList paths;
+    if (wanted.isEmpty()) return true;
     QSet<QString> seen;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return paths;
+    if (snap == INVALID_HANDLE_VALUE) return false;
     PROCESSENTRY32W pe{};
     pe.dwSize = sizeof(pe);
     if (Process32FirstW(snap, &pe)) {
         do {
             const QString exe = QString::fromWCharArray(pe.szExeFile).toLower();
+            if (!executables.contains(exe)) continue;
             HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
-            if (!proc) continue;
+            if (!proc) {
+                CloseHandle(snap);
+                return false;
+            }
             wchar_t buf[4096];
             DWORD size = 4096;
             const bool got = QueryFullProcessImageNameW(proc, 0, buf, &size);
             CloseHandle(proc);
-            if (!got) continue;
+            if (!got) {
+                CloseHandle(snap);
+                return false;
+            }
             const QString path = QString::fromWCharArray(buf);
             if (!wanted.contains(exe) && !wanted.contains(path.toLower())) continue;
             if (seen.contains(path.toLower())) continue;
@@ -94,8 +105,9 @@ QStringList runningPaths(const QStringList &names) {
             paths << path;
         } while (Process32NextW(snap, &pe));
     }
+    const bool complete = GetLastError() == ERROR_NO_MORE_FILES;
     CloseHandle(snap);
-    return paths;
+    return complete;
 }
 
 std::vector<UINT64> physicalLuids(bool *haveTun) {
@@ -148,21 +160,28 @@ bool addAppBlock(FWP_BYTE_BLOB *appId, UINT64 luid, bool anyInterface, const GUI
 
 bool applyLocked() {
     if (!openEngine()) return false;
+    QStringList paths;
+    if (!runningPaths(processNames, paths)) {
+        setStatus(QStringLiteral("Kill switch: failed to enumerate processes. Keeping previous filters."));
+        return false;
+    }
     std::vector<UINT64> previous = filterIds;
     filterIds.clear();
 
     bool haveTun = false;
     auto luids = physicalLuids(&haveTun);
-    tunUp = haveTun;
     const bool anyInterface = emulating || luids.empty();
     if (anyInterface) luids.push_back(0);
 
     bool ok = true;
-    auto paths = runningPaths(processNames);
     for (const auto &path: paths) {
         FWP_BYTE_BLOB *appId = nullptr;
         DWORD err = FwpmGetAppIdFromFileName0(reinterpret_cast<const wchar_t *>(path.utf16()), &appId);
-        if (err != ERROR_SUCCESS || appId == nullptr) continue;
+        if (err != ERROR_SUCCESS || appId == nullptr) {
+            setStatus(QStringLiteral("WFP app ID failed for %1: 0x%2").arg(path).arg(err, 0, 16));
+            ok = false;
+            break;
+        }
         for (auto luid: luids) {
             ok = addAppBlock(appId, luid, anyInterface, FWPM_LAYER_ALE_AUTH_CONNECT_V4) && ok;
             ok = addAppBlock(appId, luid, anyInterface, FWPM_LAYER_ALE_AUTH_CONNECT_V6) && ok;
@@ -179,6 +198,7 @@ bool applyLocked() {
     filterIds = previous;
     deleteFilters();
     filterIds = added;
+    tunUp = haveTun;
 
     QString tunState = haveTun ? QStringLiteral("neko-tun up, proxied apps flow through it")
                                : QStringLiteral("neko-tun missing, proxied apps blocked on physical NICs");
@@ -198,13 +218,15 @@ bool applyLocked() {
 KillSwitch::Result KillSwitch::Arm(const QStringList &names) {
     QMutexLocker lock(&mu);
     Result result;
+    const auto previousNames = processNames;
     processNames = names;
     processNames.removeDuplicates();
-    armed = true;
     if (!applyLocked()) {
+        processNames = previousNames;
         result.message = statusText;
         return result;
     }
+    armed = true;
     result.ok = true;
     result.message = statusText;
     return result;
